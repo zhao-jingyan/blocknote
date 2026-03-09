@@ -1,0 +1,70 @@
+FSM 逻辑表格
+
+状态	触发条件	动作 (Action)	下一状态
+Caching	dirty_list 有变动	最新快照实时同步到 IndexedDB (持久化)；开启 x 秒计时	-
+Caching	x 秒超时 / Queue 满 / Delete 防抖结束	锁定当前 Queue 为 Sending_Buffer；清空 Queue	Syncing
+Syncing	进入状态	发送 Sending_Buffer 和 local_version	-
+Syncing	收到 R.ok(server_version)	更新本地 local_version = server_version；清空 Sending_Buffer	Caching
+Syncing	HTTP Timeout	重试计数 +1	Syncing (若 < 3)
+Syncing	收到 R.fail (后端逻辑错/版本旧)	触发全量同步请求（含当前所有 Sending Buffer 和Pending Buffer内容）	Recovery
+Recovery	三次 Timeout 或 R.fail	发送 Full Snapshot + 强制更新标志	Caching (成功) / Error(失败)
+Error	全部失败	停止云端同步；UI 提示“离线编辑中”；持续写 IndexedDB	Caching (网路恢复后)
+
+核心Config 参数：
+- Cache 倒计时：300-500ms（使得编辑记录原子化，细粒度）
+- Sync 计时：3-5s（无操作3-5秒后调用一次接口）
+- Sync 尝试次数：3（tbd）
+- Recovery尝试次数：3（tbd）
+三大核心支柱
+- 双缓冲区 (Buffer Strategy)：
+  - Pending Queue：收集用户实时的编辑（增加/删除/修改）。
+  - Sending Queue：一旦触发同步，锁定当前数据发送。
+  - 逻辑优势：解决了“发送请求时用户继续输入”导致的竞态问题。如果同步失败，Pending 和 Sending 会合并，确保不丢字。
+- 多级触发机制：
+  - 常规模式：x 秒无操作静默保存。
+  - 紧迫模式：Delete 操作触发 Debounce (防抖)，结束后不等待队列满直接推送，兼顾响应速度与网络负载。
+  - 强制模式：队列满或 y 秒长超时强制推送。
+- 异常自愈 (Self-Healing)：
+  - 网络异常：HTTP Timeout 后自动重试（3次）。
+  - 逻辑异常：后端反馈 R.fail（如序列号对不上），前端放弃增量，改发 Full Snapshot（全量快照）强行对齐。
+  - 终极离线：若全量也失败，数据锁死在 IndexedDB，直到网络恢复。
+
+实现建议 (Implementation Tips)
+1. 后端幂等性：由于有重试机制，后端处理 Op Log 时务必根据 (session_id, seq_id) 去重，防止重试导致重复插入。
+2. 前端版本号：建议前端维护一个 last_synced_v。每次 R.ok 后端返回最新的版本号，前端更新它。这在处理“全量保存”后的基准对齐非常有帮助。
+3. 用户感知：在 UI 上提供一个“云端已同步 / 正在同步 / 离线暂存”的状态灯。这能极大缓解用户在弱网环境下的焦虑。
+
+1. 增量同步接口 (Incremental Sync)
+这是最常用的接口，对应 FSM 的 Syncing 状态。
+- 路径: POST /api/v1/doc/{docId}/sync
+- 功能: 接收一段原子操作序列，存入数据库的 Log 表，并更新文档当前状态。
+- 请求体 (Payload):
+- JSON
+{
+  "client_id": "uuid-12345",     // 客户端唯一标识，用于幂等校验
+  "base_version": 102,           // 前端认知的当前版本"seq_id": 45,                  // 本次推送的操作序列号，累增
+  "ops": [                       // 原子操作列表
+    { "type": "insert", "pos": 12, "content": "a", "timestamp": 167890123 },
+    { "type": "delete", "pos": 5, "len": 1 }
+  ]
+}
+- 响应 (Response):
+  - R.ok: { "status": "success", "new_version": 103 }
+  - R.fail (版本不一致): { "status": "fail", "code": "VERSION_MISMATCH", "server_version": 110 } -> 触发 Recovery
+
+---
+2. 全量保存/恢复接口 (Recovery / Full Save)
+对应 FSM 的 Recovery 状态，用于逻辑纠错或首次同步。
+- 路径: PUT /api/v1/doc/{docId}/recovery
+- 功能: 强制用前端的快照覆盖后端状态，或者在 Op Log 错乱时重置基准。
+- 请求体 (Payload):
+- JSON
+{
+  "client_id": "uuid-12345",
+  "force": true,                 // 是否强制覆盖
+  "last_seq_id": 45,             // 最后一个成功处理的 
+  seq_id"full_content": "......",       // 整个文档的完整文本/结构
+  "snapshot_hash": "md5-xxxx"    // 可选，校验完整性
+}
+- 响应 (Response):
+  - R.ok: { "status": "success", "new_version": 104 }

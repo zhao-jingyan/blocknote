@@ -1,0 +1,49 @@
+---
+description: BlockNote 编辑器 Demo 的交互状态与 auto-save / log 约定
+globs: src/**/*.{ts,tsx}
+alwaysApply: false
+---
+
+# BlockNote 编辑器 Demo 交互与状态约定
+
+本仓库是 BlockNote 编辑器的 Demo，实现时需遵循以下关键交互状态与保存逻辑。
+
+## 1. 加载中（Loading）
+
+- **时机**：文档初次打开、从远端/存储加载时。
+- **表现**：使用**骨架屏（Skeleton Screen）**，不直接渲染编辑器。
+- **实现建议**：用 `loading` 状态控制渲染；加载完成后切到编辑器视图。可配合 antd `Skeleton` 或自定义骨架块。
+
+## 2. 空状态（Empty）
+
+- **时机**：新文档、无任何 block 时。
+- **表现**：显示占位符文案：**「输入 '/' 唤起菜单」**。
+- **实现建议**：根据 `editor.document` 是否为空（或仅有一个空 paragraph）判断；空时显示占位符，有内容时隐藏。
+
+## 3. 保存状态与右上角状态灯
+
+- **位置**：页面**右上角**，小型状态指示（微型状态灯）。
+- **状态与含义**：
+  - **蓝色**：保存中（saving）
+  - **绿色**：已保存（saved）
+  - **红色**：离线或保存失败（offline / save failed）
+- **实现建议**：用 `saveStatus: 'saving' | 'saved' | 'error'` 等状态驱动样式（如圆点/小图标+颜色）。
+
+## 4. Auto-Save 与 Log 记录
+
+- **Auto-Save**：
+  - 在内容变更（如 `useEditorChange` / `onChange`）后触发保存逻辑。
+  - 建议防抖（如 500–800ms），避免每次按键都请求。
+  - 保存中显示蓝色；成功切绿色；失败或离线切红色。
+- **Log 记录**：
+  - 关键操作需要可追溯：例如「保存请求发起」「保存成功」「保存失败」及可选的操作类型（如创建/编辑/删除 block）。
+  - 可在控制台输出、或写入内存/本地队列，便于后续对接后端或调试。
+- **实现建议**：
+  - 抽离 `useAutoSave(editor, options)` 或类似 hook，内部处理防抖、状态、以及 log 调用。
+  - 提供简单 `logSaveEvent(type, payload)` 接口，便于统一扩展为上报或持久化。
+
+## 技术栈提醒
+
+- 编辑器：BlockNote（`@blocknote/react` + `@blocknote/mantine`）。
+- UI 组件：antd（如 Skeleton、状态灯可复用或参考 antd 的 Status/Alert 等）。
+- 状态灯可用纯 CSS 圆点 + 颜色，或 antd 的 Badge / Tag 等做轻量展示。
